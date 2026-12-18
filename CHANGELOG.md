@@ -8,6 +8,25 @@ uses simple `MAJOR.MINOR` tags.
 
 Nothing yet.
 
+## [0.8] — 2026-12-18
+
+### Fixed
+
+- Opening the player no longer starts a second connection during clock sync.
+  Returning from the background keeps a healthy stream running.
+- Late statistics and timecode callbacks from a previous connection no longer
+  affect a new session.
+- A timestamp ending exactly at a read boundary is delivered once. The parser
+  also skips invalid timestamp values and resumes scanning.
+
+### Changed
+
+- SEI sync adjusts speed in proportion to the estimated lag error. The
+  configured percentage limits the correction. A smaller exit threshold
+  reduces speed changes near the target.
+- Updated relay capacity messages and documentation for KarRelay 0.8.
+  Existing settings are preserved.
+
 ## [0.7] — 2026-10-05
 
 ### Changed

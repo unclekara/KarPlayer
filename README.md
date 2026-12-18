@@ -28,7 +28,7 @@ operator kicks). Encryption (PBKEYLEN 128/192/256), receiver-side TSBPD
 latency, bandwidth cap, and stream-ID are all wired through. Runs on
 phones, tablets and Android TV / leanback launchers.
 
-Current version: **0.7** — see [CHANGELOG.md](CHANGELOG.md). For module
+Current version: **0.8** — see [CHANGELOG.md](CHANGELOG.md). For module
 layout and data flows see [ARCHITECTURE.md](ARCHITECTURE.md); for
 on-the-wire and inter-module contracts see [API.md](API.md).
 
@@ -46,11 +46,11 @@ on-the-wire and inter-module contracts see [API.md](API.md).
 - **OFF** — plain playback at the negotiated latency.
 - **LOW_LATENCY** — speed-nudge live-edge chaser (1.03× / 1.06×) without
   `seekTo()` (which would reset the SRT loader).
-- **SEI_SYNC** — frame-accurate lock to the relay's timeline using a
+- **SEI_SYNC** — targets a chosen playback lag using a
   `KarSEI-TSYNC` SEI carried in the TS. NTP-style HTTP clock-sync to the
   relay aligns phone↔relay clocks first; the controller then holds a
   user-configurable target lag via small speed adjustments.
-  Requires a Pro-licensed KarRelay to emit TSYNC.
+  Enable SEI on the source or channel. KarRelay 0.8 includes it for free.
 
 ### Resilience
 - **Bounded auto-reconnect** (3 attempts, exponential backoff). After three
@@ -60,7 +60,7 @@ on-the-wire and inter-module contracts see [API.md](API.md).
   side-channel: *wrong stream id* (`SRT_REJX_FORBIDDEN`), *viewer limit*
   (`SRT_REJX_OVERLOAD`), *operator kick* (`/api/disconnect-reason`).
 - Faster reconnect on Wi-Fi roaming via `ConnectivityManager.NetworkCallback`.
-- Lifecycle-driven reconnect on resume (skipped during PiP transitions).
+- Resume checks preserve healthy sessions and skip PiP transitions.
 
 ### Platform
 - **Picture-in-Picture** — playback survives Home / Recents.

@@ -15,7 +15,7 @@ internal object SrtNative {
     // SRT rejection reason codes set by the KarRelay listener and read
     // back via srt_getrejectreason(). Values match libsrt access_control.h.
     const val REJ_NONE = 0
-    const val REJX_OVERLOAD = 1402   // free-tier viewer limit reached
+    const val REJX_OVERLOAD = 1402   // relay capacity reached
     const val REJX_FORBIDDEN = 1403  // stream id not allowed for this source
 
     external fun nativeCreate(): Long

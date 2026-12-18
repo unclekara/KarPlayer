@@ -67,8 +67,8 @@ class PlayerManager(context: Context) {
         override fun onAvailable(network: Network) {
             if (!hadLoss) return
             hadLoss = false
-            if (!autoReconnectEnabled || lastEndpoint == null) return
             mainHandler.post {
+                if (!autoReconnectEnabled || lastEndpoint == null) return@post
                 val s = _state.value
                 if (s == PlayerState.RECONNECTING || s == PlayerState.ERROR) {
                     cancelReconnect()
@@ -145,7 +145,10 @@ class PlayerManager(context: Context) {
     private var syncStaleJob: Job? = null
     private var syncMirrorJob: Job? = null
     private var liveEdgeJob: Job? = null
-    private var activeDataSource: SrtDataSource? = null
+    private var resumeJob: Job? = null
+    // Read and invalidate only on the application thread. Workers capture
+    // a token at factory construction and post back before checking it.
+    private val sessions = SessionGeneration()
     private var syncController: PlayerSyncController? = null
     private var liveEdgeTargetMs: Int = 0
 
@@ -196,7 +199,7 @@ class PlayerManager(context: Context) {
                 rejectEx?.isWrongStreamId == true ->
                     "Wrong stream ID — not allowed for this source."
                 rejectEx?.isViewerLimit == true ->
-                    "Relay free plan: max 3 viewers per source."
+                    "The relay has reached its viewer capacity."
                 else -> error.message ?: error.errorCodeName
             }
 
@@ -314,6 +317,7 @@ class PlayerManager(context: Context) {
         cancelReconnect()
         clockSyncJob?.cancel(); clockSyncJob = null
         teardownCurrentSession()
+        teardownSyncController()
         _state.value = PlayerState.CONNECTING
         lastEndpoint = Endpoint(host, port, options)
         this.relayHttpPort = relayHttpPort
@@ -342,7 +346,6 @@ class PlayerManager(context: Context) {
         setPreferredAudioLanguage(preferredAudioLanguage)
 
         // (Re)create the sync controller if the user enabled SEI_SYNC.
-        teardownSyncController()
         var createdSyncController: PlayerSyncController? = null
         if (seiSync != null) {
             val controller = PlayerSyncController(_player, seiSync)
@@ -359,13 +362,13 @@ class PlayerManager(context: Context) {
         liveEdgeJob?.cancel()
         if (liveEdgeTargetMs > 0 && seiSync == null) {
             liveEdgeJob = scope.launch {
-                var lastSpeed = 1.0f
                 while (isActive) {
                     delay(LIVE_EDGE_CHECK_MS)
                     if (!_player.isPlaying) continue
                     val current = _player.currentPosition
                     val buffered = _player.bufferedPosition
                     val gap = buffered - current
+                    val lastSpeed = _player.playbackParameters.speed
                     val nextSpeed = when {
                         gap > liveEdgeTargetMs * 4L -> LOW_LATENCY_FAST_SPEED
                         gap > liveEdgeTargetMs * 2L -> LOW_LATENCY_CATCHUP_SPEED
@@ -374,7 +377,6 @@ class PlayerManager(context: Context) {
                     }
                     if (kotlin.math.abs(nextSpeed - lastSpeed) > 0.001f) {
                         _player.playbackParameters = PlaybackParameters(nextSpeed)
-                        lastSpeed = nextSpeed
                         Log.i(
                             TAG,
                             "lowLatencySpeed: gap=${gap}ms target=${liveEdgeTargetMs}ms " +
@@ -468,7 +470,6 @@ class PlayerManager(context: Context) {
         teardownCurrentSession()
         teardownSyncController()
         liveEdgeJob?.cancel(); liveEdgeJob = null
-        mainHandler.post { _player.playbackParameters = PlaybackParameters(1.0f) }
         lastEndpoint = null
         _state.value = PlayerState.IDLE
         _stats.value = SrtStats()
@@ -480,15 +481,37 @@ class PlayerManager(context: Context) {
         if (wifiLock.isHeld) runCatching { wifiLock.release() }
     }
 
+    fun onAppStopped() {
+        resumeJob?.cancel()
+    }
+
     fun onAppResumed() {
-        if (recentlyInPip) return
+        if (recentlyInPip || _isInPip.value || !autoReconnectEnabled) return
         val ep = lastEndpoint ?: return
-        if (!autoReconnectEnabled) return
-        cancelReconnect()
-        teardownCurrentSession()
-        _state.value = PlayerState.CONNECTING
-        _reconnectAttempt.value = 0
-        startSession(ep)
+        if (_state.value == PlayerState.CONNECTING || reconnectJob?.isActive == true) return
+        val token = sessions.current
+        val position = _player.currentPosition
+        val packets = _stats.value.receivedPackets
+        resumeJob?.cancel()
+        resumeJob = scope.launch {
+            // Give the surface, decoder and packet counters time to resume.
+            delay(2_000)
+            if (!sessions.isCurrent(token) || !autoReconnectEnabled ||
+                recentlyInPip || _isInPip.value || reconnectJob?.isActive == true) return@launch
+            val stalled = needsRecovery(
+                state = _state.value,
+                advancing = _player.currentPosition != position,
+                receiving = _stats.value.receivedPackets != packets,
+                paused = !_player.playWhenReady ||
+                    _player.playbackSuppressionReason != Player.PLAYBACK_SUPPRESSION_REASON_NONE,
+                gapMs = _player.totalBufferedDuration,
+                maxBufferMs = currentMaxBufferMs
+            )
+            if (!stalled) return@launch
+            resumeJob = null
+            teardownCurrentSession()
+            startSession(ep)
+        }
     }
 
     fun setSurface(surface: Surface?) {
@@ -502,7 +525,8 @@ class PlayerManager(context: Context) {
         clockSyncJob?.cancel(); clockSyncJob = null
         teardownSyncController()
         liveEdgeJob?.cancel(); liveEdgeJob = null
-        mainHandler.post { _player.playbackParameters = PlaybackParameters(1.0f) }
+        sessions.invalidate()
+        resumeJob?.cancel()
         statsJob?.cancel()
         scope.cancel()
         if (wifiLock.isHeld) runCatching { wifiLock.release() }
@@ -519,17 +543,23 @@ class PlayerManager(context: Context) {
         val starting = _state.value == PlayerState.RECONNECTING
         if (!starting) _state.value = PlayerState.CONNECTING
 
-        // The data source delivers SEI timestamps from ExoPlayer's Loader
-        // thread; PlayerSyncController has to touch player.playbackParameters
-        // which is main-thread-only. Bounce via mainHandler.
-        val seiSink: ((Long) -> Unit)? = syncController?.let { c ->
-            { ts -> mainHandler.post { c.onSeiTimestamp(ts) } }
+        val token = sessions.current
+        val seiSink: ((Long) -> Unit)? = syncController?.let { controller ->
+            { ts ->
+                val receivedNs = System.nanoTime()
+                mainHandler.post {
+                    if (sessions.isCurrent(token) && syncController === controller) {
+                        controller.onSeiTimestamp(ts, receivedNs)
+                    }
+                }
+            }
         }
         val dsFactory = SrtDataSourceFactory(
             options = ep.options,
             onDataSourceCreated = { ds ->
-                activeDataSource = ds
-                attachStatsFlow(ds)
+                mainHandler.post {
+                    if (sessions.isCurrent(token)) attachStatsFlow(ds, token)
+                }
             },
             onSeiTimestamp = seiSink
         )
@@ -537,6 +567,7 @@ class PlayerManager(context: Context) {
             .create(Uri.parse("srt://${ep.host}:${ep.port}"))
 
         mainHandler.post {
+            if (!sessions.isCurrent(token)) return@post
             _player.setMediaSource(mediaSource)
             _player.prepare()
             _player.playWhenReady = true
@@ -548,9 +579,10 @@ class PlayerManager(context: Context) {
         webPort: Int,
         controller: PlayerSyncController
     ) {
+        val token = sessions.current
         clockSyncJob = scope.launch {
             val sample = estimateRelayClockWithRetry(host, webPort, controller, maxAttempts = 3)
-            if (syncController !== controller || !autoReconnectEnabled) return@launch
+            if (!sessions.isCurrent(token) || syncController !== controller || !autoReconnectEnabled) return@launch
             if (sample != null) {
                 controller.updateClockOffset(sample.offsetMs)
             } else {
@@ -630,10 +662,13 @@ class PlayerManager(context: Context) {
         // Refine the reason text from the relay's side-channel (kicks and
         // limits surface here even when the SRT error was generic). Purely
         // cosmetic — does not affect the retry flow.
+        val token = sessions.current
         scope.launch {
-            when (fetchDisconnectReason()) {
+            val reason = fetchDisconnectReason()
+            if (!sessions.isCurrent(token)) return@launch
+            when (reason) {
                 "kicked"          -> _lastError.value = "Disconnected by the relay operator."
-                "viewer_limit"    -> _lastError.value = "Relay free plan: max 3 viewers per source."
+                "viewer_limit"    -> _lastError.value = "The relay has reached its viewer capacity."
                 "wrong_stream_id" -> _lastError.value = "Wrong stream ID — not allowed for this source."
             }
         }
@@ -694,13 +729,14 @@ class PlayerManager(context: Context) {
     }
 
     private fun teardownCurrentSession() {
+        sessions.invalidate()
+        resumeJob?.cancel(); resumeJob = null
         statsJob?.cancel(); statsJob = null
-        activeDataSource = null
-        mainHandler.post {
-            _player.playbackParameters = PlaybackParameters(1.0f)
-            _player.stop()
-            _player.clearMediaItems()
-        }
+        // All teardown callers run on Main. Stop this player before a
+        // rebuild can replace it or a later prepare can enter the queue.
+        _player.playbackParameters = PlaybackParameters(1.0f)
+        _player.stop()
+        _player.clearMediaItems()
         _stats.value = SrtStats()
         syncController?.reset()
     }
@@ -731,10 +767,10 @@ class PlayerManager(context: Context) {
         }
     }
 
-    private fun attachStatsFlow(ds: SrtDataSource) {
+    private fun attachStatsFlow(ds: SrtDataSource, token: Long) {
         statsJob?.cancel()
         statsJob = scope.launch {
-            ds.stats.collect { _stats.value = it }
+            ds.stats.collect { if (sessions.isCurrent(token)) _stats.value = it }
         }
     }
 
@@ -777,6 +813,7 @@ class PlayerManager(context: Context) {
         // main thread before startSession posts setMediaSource, so there is
         // no observer on the soon-to-be-released player at this point.
         val old = _player
+        old.removeListener(playerListener)
         _player = buildPlayer(newMaxBufferMs)
         mainHandler.post { old.release() }
     }

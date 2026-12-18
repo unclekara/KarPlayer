@@ -116,8 +116,17 @@ fun PlayerScreen(
 
     val lifecycleOwner = LocalLifecycleOwner.current
     DisposableEffect(lifecycleOwner) {
+        // addObserver replays ON_RESUME for an already resumed activity.
+        // Only a real trip to the background warrants a health check.
+        var stopped = false
         val observer = LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_RESUME) viewModel.onAppResumed()
+            if (event == Lifecycle.Event.ON_STOP) {
+                stopped = true
+                viewModel.onAppStopped()
+            } else if (event == Lifecycle.Event.ON_RESUME && stopped) {
+                stopped = false
+                viewModel.onAppResumed()
+            }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }

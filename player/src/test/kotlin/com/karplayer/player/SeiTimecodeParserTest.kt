@@ -80,4 +80,34 @@ class SeiTimecodeParserTest {
         // match — confirms carry was dropped.
         assertTrue(rest.isEmpty())
     }
+
+    @Test
+    fun everySplitIncludingEndOfTimestampEmitsExactlyOnce() {
+        val record = sei(42L)
+        val data = record + byteArrayOf(0x80.toByte())
+        for (split in 0..record.size) {
+            val parser = SeiTimecodeParser()
+            val found = parser.feed(data, 0, split) +
+                parser.feed(data, split, data.size - split)
+            assertEquals("split=$split", listOf(42L), found)
+        }
+    }
+
+    @Test
+    fun malformedMarkersDoNotHideTheNextRecord() {
+        val data = sei(-1L) + SeiTimecodeParser.UUID_TSYNC + sei(123L)
+        for (split in 0..data.size) {
+            val parser = SeiTimecodeParser()
+            val found = parser.feed(data, 0, split) +
+                parser.feed(data, split, data.size - split)
+            assertEquals("split=$split", listOf(123L), found)
+        }
+    }
+
+    @Test
+    fun oneByteReadsPreserveAdjacentRecords() {
+        val parser = SeiTimecodeParser()
+        val data = sei(1L) + sei(2L) + byteArrayOf(0)
+        assertEquals(listOf(1L, 2L), data.indices.flatMap { parser.feed(data, it, 1) })
+    }
 }

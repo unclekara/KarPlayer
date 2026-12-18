@@ -29,7 +29,7 @@ internal class SeiTimecodeParser {
 
     private val uuid = UUID_TSYNC
     private val timestampSize = 8
-    private val maxCarry = uuid.size + timestampSize
+    private val maxCarry = uuid.size + timestampSize - 1
 
     /**
      * Bytes carried over from the tail of the previous feed, in case a UUID
@@ -63,7 +63,14 @@ internal class SeiTimecodeParser {
             if (idx < 0) break
             val tsStart = idx + uuid.size
             if (tsStart + timestampSize <= haystack.size) {
-                results.add(readBigEndianLong(haystack, tsStart))
+                // A truncated marker immediately followed by another UUID
+                // would otherwise consume its first bytes as a timestamp.
+                val micros = readBigEndianLong(haystack, tsStart)
+                if (micros !in 0L..MAX_TIMESTAMP_US) {
+                    searchFrom = idx + 1
+                    continue
+                }
+                results.add(micros)
                 // Continue past this match to find subsequent SEIs in the
                 // same buffer (rare, but cheap to check).
                 searchFrom = tsStart + timestampSize
@@ -109,6 +116,10 @@ internal class SeiTimecodeParser {
     }
 
     companion object {
+        // UTC microseconds through year 9999. Reject corrupt values
+        // before subtracting them from a wall-clock reading.
+        private const val MAX_TIMESTAMP_US = 253402300799999999L
+
         /** The 16-byte marker the relay writes between the SEI header and
          *  the timestamp payload. */
         val UUID_TSYNC: ByteArray = byteArrayOf(

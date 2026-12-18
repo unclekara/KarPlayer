@@ -31,6 +31,7 @@ class PlayerViewModel(
 
     fun clearError() = playerManager.clearError()
 
+    fun onAppStopped() = playerManager.onAppStopped()
     fun onAppResumed() = playerManager.onAppResumed()
 
     private val _config = MutableStateFlow(ConnectionConfig())

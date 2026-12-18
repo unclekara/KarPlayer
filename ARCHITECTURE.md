@@ -116,9 +116,15 @@ process (`rememberSaveable` guard) and only if
 
 ### SEI sync
 Relay injects `KarSEI-TSYNC` (UTC µs) per I-frame → player parses → controller
-holds target lag via small speed adjustments. Requires the relay to be on a
-Pro licence (`sei_sync`); otherwise the relay emits no TSYNC and the player
-falls back to LOW_LATENCY / OFF.
+estimates playback lag and applies a bounded proportional correction.
+KarRelay 0.8 includes SEI injection for free. When marks stop, playback
+returns to normal speed after the stale timeout.
+
+### Session lifetime
+Each teardown advances a generation on the main thread. A queued prepare,
+statistics subscription or SEI callback checks its generation before changing
+state. The screen only schedules a resume check after ON_STOP, so attaching
+the lifecycle observer does not restart playback during initial clock sync.
 
 ---
 
@@ -130,9 +136,8 @@ falls back to LOW_LATENCY / OFF.
   SRT forces a loader reset → a fresh SRT connection. We use speed nudges.
 - **16 KB alignment**: all native `.so` linked with
   `-Wl,-z,max-page-size=16384`.
-- **Licensing**: KarPlayer is **not** part of the licensing chain — no
-  Ed25519 verify, no activation client. What it shows (sync availability,
-  rejection reasons) is driven entirely by what the relay sends.
+- **Compatibility** with older relays includes reporting subscriber capacity
+  errors without assuming a specific plan or limit.
 
 See [API.md](API.md) for the wire-protocol and module contracts,
 [README.md](README.md) for build/run.

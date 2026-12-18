@@ -67,12 +67,7 @@ callback onto the main thread before touching ExoPlayer.
 
 ### 1.4 KarSEI-LCNS (dropped)
 
-Originally planned: a second SEI carrying an Ed25519 token that the
-player would verify natively and use to suppress a bouncing watermark.
-Removed — KarPlayer no longer participates in licensing. The relay
-enforces Pro features on the locally-cached envelope; the player just
-reflects what arrives. Which features those are is listed on
-[KarRelay](https://github.com/unclekara/KarRelay).
+KarPlayer only uses the timecode marker. KarRelay 0.8 requires no activation.
 
 ### 1.5 Relay clock-sync HTTP
 
@@ -94,7 +89,7 @@ Four Gradle modules:
 ```
 :app      Application entry, MainActivity, launcher icon, manifest, theme.
 :srt      JNI bridge to libsrt + Media3 DataSource over SRT.
-:player   ExoPlayer wiring, SRT pipeline, SEI sync, license cache.
+:player   ExoPlayer wiring, SRT pipeline, SEI sync.
 :ui       Compose UI screens, ViewModel, focusable controls.
 ```
 
@@ -198,7 +193,8 @@ class PlayerManager(context: Context) {
     )
 
     fun disconnect()
-    fun onAppResumed()          // call on Activity ON_RESUME
+    fun onAppStopped()
+    fun onAppResumed()          // after ON_STOP only
     fun setSurface(s: Surface?)
     fun setInPipMode(value: Boolean)
     fun release()               // call from Application.onTerminate
@@ -222,9 +218,10 @@ Behaviour notes:
   estimate is attempted before the session starts (up to 3 × 1 s
   retries); if it fails the session starts anyway and a background
   retry continues to refine the offset.
-* `onAppResumed()` does a forced reconnect — *unless* the activity
-  is in or has recently exited PiP (2 s guard) — so the back-buffer
-  doesn't accumulate while the app was backgrounded.
+* After a real stop and resume, the app checks playback progress and SRT
+  packet counts over two seconds. A stalled stream or a buffer more than a
+  second above its ceiling triggers recovery. Initial connection, active
+  reconnects, PiP transitions and paused playback are left alone.
 
 #### [PlayerSyncController.kt](player/src/main/kotlin/com/karplayer/player/PlayerSyncController.kt)
 
@@ -243,7 +240,7 @@ class PlayerSyncController(player: ExoPlayer, config: SeiSyncConfig) {
     val state:          StateFlow<State>
     val measuredLagMs:  StateFlow<Long?>
 
-    fun onSeiTimestamp(seiMicros: Long)
+    fun onSeiTimestamp(seiMicros: Long, receivedNs: Long = System.nanoTime())
     fun checkStaleness()                                // call from a 1 Hz timer
     fun updateClockOffset(clockOffsetMs: Long)
     fun reset()
@@ -251,12 +248,13 @@ class PlayerSyncController(player: ExoPlayer, config: SeiSyncConfig) {
 ```
 
 Lag formula: `lag = (now − seiMicros) − clockOffset + (buffered − currentPosition)`.
-This is the **rendered-frame lag**, not the data-source-input lag, so
-LOCKED actually means "what the user sees matches the target".
-
-Pure decision function `decideSpeed(lagMs, cfg) → SpeedDecision`
-is exposed in the companion object for unit testing without an
-ExoPlayer.
+This estimates playback lag. The input marker is not a frame presentation
+callback. The controller scales correction with the error, capped by the
+configured percentage. It uses a horizon of at least four seconds or two
+observed marker intervals, whichever is longer. Correction starts outside the
+deadband and stops at 75% of that threshold when approaching the target.
+Marks queued for more than a second are ignored. Five seconds of silence
+restore normal speed and clear the lag reading on the next timer tick.
 
 #### [RelayClockSync.kt](player/src/main/kotlin/com/karplayer/player/RelayClockSync.kt)
 
@@ -291,7 +289,7 @@ internal class SeiTimecodeParser {
 ```
 
 Thread affinity: single-threaded, owned by one `SeiAwareDataSource`.
-Carry buffer capped at `UUID.size + 8 = 24` bytes.
+Carry buffer capped at `UUID.size + 8 - 1 = 23` bytes.
 
 #### [SeiAwareDataSource.kt](player/src/main/kotlin/com/karplayer/player/SeiAwareDataSource.kt)
 
@@ -412,14 +410,8 @@ The UI's `SyncMode` enum is translated in
 
 ## 6. Licensing posture
 
-KarPlayer is **not** part of the activation/licensing chain — no
-Ed25519 verification, no LCNS-SEI parsing, no licensing client. Pro
-features (SEI timecode emission, viewer limits, etc.) are enforced
-entirely inside KarRelay; KarPlayer simply renders what the relay
-sends and reflects rejection reasons coming over SRT / the HTTP
-side-channel (section 7 below).
-
-See [KarRelay](https://github.com/unclekara/KarRelay) for what the relay enforces.
+KarPlayer and [KarRelay 0.8](https://github.com/unclekara/KarRelay)
+work without activation. Capacity errors from older relays remain supported.
 
 ---
 
@@ -444,7 +436,7 @@ Recognised codes (gosrt and libsrt share the wire encoding):
 | Code | Meaning                            | Player message                                   |
 |------|------------------------------------|--------------------------------------------------|
 | 1403 | REJX_FORBIDDEN — streamid blocked  | "Wrong stream ID — not allowed for this source." |
-| 1402 | REJX_OVERLOAD — viewer-limit hit   | "Relay is on the free plan: max 3 viewers…"     |
+| 1402 | REJX_OVERLOAD — viewer-limit hit   | "The relay has reached its viewer capacity."     |
 | else | Network / generic                   | `error.message` ?: `errorCodeName`              |
 
 ### 7.2 HTTP side-channel (mid-session kicks)

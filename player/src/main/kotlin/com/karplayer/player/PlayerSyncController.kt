@@ -9,21 +9,10 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlin.math.abs
 
 /**
- * Drives ExoPlayer's playback speed so the displayed position converges to
- * a fixed wall-clock lag behind the relay's SEI timestamp.
- *
- * When a `KarSEI-TSYNC` mark is found in the incoming stream the data
- * source calls [onSeiTimestamp]. We measure
- * `lag = now() - sei_micros`, compare it against [SeiSyncConfig.targetLagMs],
- * and apply one of three speeds:
- *
- *   - within ±deadband of target → 1.0× (LOCKED)
- *   - we're behind (lag > target + deadband) → 1 + maxAdjust/100 (CATCHING_UP)
- *   - we're ahead (lag < target − deadband) → 1 − maxAdjust/100 (SLOWING_DOWN)
- *
- * If no SEI has been seen for [STALE_MS], state collapses to [State.NO_SEI]
- * and speed is restored to 1.0×. Call [checkStaleness] periodically (e.g.
- * once per second) for that side-effect to fire while the stream is silent.
+ * Estimate playback lag from a relay timestamp and the buffered media duration.
+ * Proportional correction tapers near the target and is capped by the user.
+ * A narrower exit threshold prevents chatter around the deadband.
+ * [checkStaleness] restores normal speed when marks stop arriving.
  */
 class PlayerSyncController(
     private val player: ExoPlayer,
@@ -58,16 +47,22 @@ class PlayerSyncController(
      * the stream. [seiMicros] is UTC microseconds from the relay's wall
      * clock.
      */
-    fun onSeiTimestamp(seiMicros: Long) {
+    fun onSeiTimestamp(seiMicros: Long, receivedNs: Long = System.nanoTime()) {
+        // Both positions and wall time are sampled on the application thread.
+        // Ignore markers stuck in its queue or older than the last sample.
+        if (System.nanoTime() - receivedNs > MAX_QUEUE_NS ||
+            (lastSeiAtMonoNs != 0L && receivedNs <= lastSeiAtMonoNs)) return
         val nowMicros = System.currentTimeMillis() * 1000L
         val rawLagMs = (nowMicros - seiMicros) / 1000L
         val edgeLagMs = rawLagMs - config.clockOffsetMs
         val playerGapMs = (player.bufferedPosition - player.currentPosition).coerceAtLeast(0L)
         val lagMs = edgeLagMs + playerGapMs
         _measuredLagMs.value = lagMs
-        lastSeiAtMonoNs = System.nanoTime()
-
-        val decision = decideSpeed(lagMs, config)
+        val intervalMs = (receivedNs - lastSeiAtMonoNs) / 1_000_000L
+        val fresh = lastSeiAtMonoNs != 0L && intervalMs in 0..STALE_MS
+        lastSeiAtMonoNs = receivedNs
+        val previous = if (fresh) _state.value else State.NO_SEI
+        val decision = decideSpeed(lagMs, config, previous, if (fresh) intervalMs else 0L)
         applySpeed(decision.speed)
         _state.value = decision.state
         logSeiDebugIfNeeded(seiMicros, nowMicros, rawLagMs, edgeLagMs, playerGapMs, lagMs, decision)
@@ -81,6 +76,7 @@ class PlayerSyncController(
         if ((System.nanoTime() - lastSeiAtMonoNs) > STALE_NS) {
             if (_state.value != State.NO_SEI) {
                 applySpeed(1.0f)
+                _measuredLagMs.value = null
                 _state.value = State.NO_SEI
             }
         }
@@ -159,22 +155,29 @@ class PlayerSyncController(
          *  un-timecoded (relay sends one per I-frame; GOP of ≥ 4 s would be
          *  unusual). */
         const val STALE_MS: Long = 5_000L
+        private const val MAX_QUEUE_NS = 1_000_000_000L
         private const val STALE_NS: Long = STALE_MS * 1_000_000L
         private const val INITIAL_DEBUG_LOGS: Int = 10
         private const val DEBUG_LOG_INTERVAL_MS: Long = 1_000L
 
-        /** Decision wrapper for testability — pure function from
-         *  (lag, config) → (speed, state). */
         data class SpeedDecision(val speed: Float, val state: State)
 
-        internal fun decideSpeed(lagMs: Long, cfg: SeiSyncConfig): SpeedDecision {
+        internal fun decideSpeed(
+            lagMs: Long,
+            cfg: SeiSyncConfig,
+            previous: State = State.NO_SEI,
+            intervalMs: Long = 0L
+        ): SpeedDecision {
             val delta = lagMs - cfg.targetLagMs
-            val adjust = cfg.maxSpeedAdjustPct.coerceIn(0, 50) / 100f
-            val speed = when {
-                delta > cfg.deadbandMs -> 1.0f + adjust
-                delta < -cfg.deadbandMs -> 1.0f - adjust
-                else -> 1.0f
-            }
+            val continuing = (delta > 0 && previous == State.CATCHING_UP) ||
+                (delta < 0 && previous == State.SLOWING_DOWN)
+            val threshold = if (continuing) cfg.deadbandMs * 3 / 4 else cfg.deadbandMs
+            val cap = cfg.maxSpeedAdjustPct.coerceIn(0, 50) / 100f
+            // Correct at most half the error per observed GOP. The 4 s
+            // minimum also limits the first step before a GOP is known.
+            val horizonMs = maxOf(4_000L, 2 * intervalMs)
+            val speed = if (abs(delta) <= threshold) 1f else
+                1f + (delta.toFloat() / horizonMs).coerceIn(-cap, cap)
             val state = when {
                 speed > 1.0f -> State.CATCHING_UP
                 speed < 1.0f -> State.SLOWING_DOWN
